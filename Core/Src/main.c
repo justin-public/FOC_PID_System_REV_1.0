@@ -40,6 +40,9 @@ uint32_t pwm_period;
 uint8_t motor_enabled = 0;
 float angle = 0.0f;
 
+// 엔코더 관련 변수
+float electrical_offset = 0.0f;  // 엔코더 오프셋 저장
+
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_ADC3_Init(void);
@@ -54,6 +57,7 @@ void set_pwm_duty(float a, float b, float c);
 void motor_enable(void);
 void motor_disable(void);
 void motor_control(void);
+float electrical_alignment_test(void);  // d축 정렬 함수
 
 // 엔코더
 float normalize_angle(float angle);
@@ -132,6 +136,10 @@ int main(void)
 
 	motor_enable();
 
+	HAL_Delay(2000);
+	electrical_offset = electrical_alignment_test();
+	printf("Initial electrical offset saved: %.3f rad\r\n", electrical_offset);
+
 
 	float desired_velocity = 5.0f;  // 최종 원하는 속도
 	target_velocity = 0.0f;
@@ -147,7 +155,7 @@ int main(void)
 			FOC_control();
 			foccontrol_time = HAL_GetTick();
 		}
-
+#if 0
 		float max_acceleration = 8.0f;  // 10 rad/s² 최대 가속도
 		float velocity_error = desired_velocity - target_velocity;
 		float max_change = max_acceleration * 0.005f;  // 5ms 간격
@@ -163,8 +171,61 @@ int main(void)
 		else{
 			target_velocity = desired_velocity;
 		}
+#endif
 	}
 
+}
+
+float electrical_alignment_test(void) {
+    printf("Start electrical alignment test\r\n");
+
+    // 1. d축에 고정 전압 인가 (로터를 d축 방향으로 강제 정렬)
+    float vd_align = 3.0f;  // d축 전압 (적당한 크기)
+    float vq_align = 0.0f;  // q축 전압 없음
+
+    // 2. 임의의 전기각도로 설정 (예: 0도)
+    float test_electrical_angle = 0.0f;
+    float cos_theta = cosf(test_electrical_angle);
+    float sin_theta = sinf(test_electrical_angle);
+
+    // 3. 역 Park 변환
+    float v_alpha = vd_align * cos_theta - vq_align * sin_theta;
+    float v_beta = vd_align * sin_theta + vq_align * cos_theta;
+
+    // 4. 역 Clarke 변환
+    float va = v_alpha;
+    float vb = -0.5f * v_alpha + 0.866f * v_beta;
+    float vc = -0.5f * v_alpha - 0.866f * v_beta;
+
+    // 5. PWM 듀티 계산
+    float duty_a = 0.5f + va / 12.0f;
+    float duty_b = 0.5f + vb / 12.0f;
+    float duty_c = 0.5f + vc / 12.0f;
+
+    // 6. PWM 출력 (2초간)
+    printf("d축 전압 인가 중... 로터가 정렬됩니다.\r\n");
+
+    for(int i = 0; i < 400; i++) {  // 2초간 (5ms × 400회)
+        set_pwm_duty(duty_a, duty_b, duty_c);
+        HAL_Delay(5);
+
+        // 매 100ms마다 엔코더 값 출력
+        if(i % 20 == 0) {
+            uint16_t raw = AS5600_ReadRawAngle();
+            float angle = (4096.0f - (float)raw) * TWO_PI / 4096.0f;
+            //float angle = ((float)raw) * TWO_PI / 4096.0f;
+            printf("Time: %dms, Raw: %d, Angle: %.3f rad (%.1f deg)\r\n",
+                   i*5, raw, angle, angle * 180.0f / PI);
+        }
+    }
+#if 1
+    // 7. 최종 측정
+    uint16_t final_raw = AS5600_ReadRawAngle();
+    float final_angle = (4096.0f - (float)final_raw) * TWO_PI / 4096.0f;
+#endif
+    // 8. PWM 정지
+    set_pwm_duty(0.5f, 0.5f, 0.5f);
+    return final_angle;
 }
 
 void set_pwm_duty(float a, float b, float c) {
@@ -273,10 +334,10 @@ float normalize_angle(float angle){
 #if 0
 // 오픈 루프 FOC 가감속 확인
 void FOC_control(void){
-    if(!motor_enabled){
-        set_pwm_duty(0.5f, 0.5f, 0.5f);
-        return;
-    }
+    //if(!motor_enabled){
+        //set_pwm_duty(0.5f, 0.5f, 0.5f);
+        //return;
+    //}
 
     // 엔코더 대신 고정된 각도로 테스트
     static float fixed_electrical_angle = 0;
@@ -1529,6 +1590,7 @@ void FOC_control(void){
 
 // 전류 속도 제어
 // 육안으로 확인되는 속도 제어
+#if 1
 void FOC_control(void){
     if(!motor_enabled){
         set_pwm_duty(0.5f, 0.5f, 0.5f);
@@ -1539,9 +1601,10 @@ void FOC_control(void){
     if(start_time == 0) start_time = HAL_GetTick();
 
     // 1. 엔코더 처리 (부드러우면서 반응성 있게)
+    // 수정
     uint16_t raw_angle = AS5600_ReadRawAngle();
-    float raw_mechanical = (4096.0f - (float)raw_angle) * TWO_PI / 4096.0f;
-    raw_mechanical -= 0.32f;
+    float raw_mechanical_angle = (4096.0f - (float)raw_angle) * TWO_PI / 4096.0f;
+    float raw_mechanical = normalize_angle(raw_mechanical_angle - electrical_offset);
 
     static float smooth_mechanical = 0;
     static uint8_t first_run = 1;
@@ -1654,7 +1717,7 @@ void FOC_control(void){
 
     // 5. Clarke 변환
     float i_alpha = ia_filtered;
-    float i_beta = (ia_filtered + 2.0f * ib_filtered) / 1.732f;
+    float i_beta = (ia_filtered + 2.0f * ib_filtered) * SQRT3_2;
 
     // 6. Park 변환
     float cos_theta = cosf(electrical_angle);
@@ -1663,7 +1726,7 @@ void FOC_control(void){
     float id_measured = i_alpha * cos_theta + i_beta * sin_theta;
     float iq_measured = -i_alpha * sin_theta + i_beta * cos_theta;
 
-    iq_measured = fabsf(iq_measured);
+    //iq_measured = fabsf(iq_measured);
 
     // 7. 빠른 전류 지령값 변화
     static float smooth_iq_ref = 0.1f;
@@ -1686,8 +1749,8 @@ void FOC_control(void){
     static float iq_integral = 0.0f;
 
     float id_ref = 0.0f;
-    float id_error = id_ref - id_measured;
-    float iq_error = smooth_iq_ref - iq_measured;
+    float id_error = id_ref - id_measured;              // 비례 제어
+    float iq_error = smooth_iq_ref - iq_measured;       // 비례 제어
 
     // 가벼운 오차 필터링
     static float id_error_filt = 0, iq_error_filt = 0;
@@ -1704,52 +1767,20 @@ void FOC_control(void){
         iq_integral += iq_error_filt * dt;
     }
 
-    // 적분 제한
-    //if(id_integral > 0.5f) id_integral = 0.5f;
-    //if(id_integral < -0.5f) id_integral = -0.5f;
-    //if(iq_integral > 0.5f) iq_integral = 0.5f;
-    //if(iq_integral < -0.5f) iq_integral = -0.5f;
-
-    // 적분 제한
+    // 적분 제한  오버 슈팅 방지
     if(id_integral > 0.2f) id_integral = 0.2f;
     if(id_integral < -0.2f) id_integral = -0.2f;
     if(iq_integral > 0.2f) iq_integral = 0.2f;
     if(iq_integral < -0.2f) iq_integral = -0.2f;
 
-    // 강력한 PID 게인 (빠른 응답)
-    //float kp = 1.2f;   // 강력한 비례 게인
-    //float ki = 6.0f;   // 강력한 적분 게인
-
-    // PID 게인 조정 (안정성을 위해) (정상)
-    //float kp = 1.5f;   // 강력한 비례 게인
-    //float ki = 8.0f;   // 강력한 적분 게인
-
     float kp = 2.0f;   // 강력한 비례 게인
     float ki = 10.0f;   // 강력한 적분 게인
-
 
     float vd_command = kp * id_error_filt + ki * id_integral;
     float vq_command = kp * iq_error_filt + ki * iq_integral;
 
     // 9. 넉넉한 전압 제한
     static float vd_smooth = 0, vq_smooth = 0;
-
-    // 전압 제한 (넉넉하게)
-    //if(vd_command > 4.0f) vd_command = 4.0f;
-    //if(vd_command < -4.0f) vd_command = -4.0f;
-    //if(vq_command > 4.0f) vq_command = 4.0f;
-    //if(vq_command < -4.0f) vq_command = -4.0f;
-    // 전압 제한 수정 3번
-    //if(vd_command > 10.0f) vd_command = 10.0f;
-    //if(vd_command < -10.0f) vd_command = -10.0f;
-    //if(vq_command > 10.0f) vq_command = 10.0f;
-    //if(vq_command < -10.0f) vq_command = -10.0f;
-
-    // 전압 제한 수정 3번  (정상 동작)
-    //if(vd_command > 8.0f) vd_command = 8.0f;
-    //if(vd_command < -8.0f) vd_command = -8.0f;
-    //if(vq_command > 8.0f) vq_command = 8.0f;
-    //if(vq_command < -8.0f) vq_command = -8.0f;
 
     if(vd_command > 11.0f) vd_command =11.0f;
     if(vd_command < -11.0f) vd_command = -11.0f;
@@ -1765,10 +1796,13 @@ void FOC_control(void){
     float v_alpha = vd_smooth * cos_theta - vq_smooth * sin_theta;
     float v_beta = vd_smooth * sin_theta + vq_smooth * cos_theta;
 
+    // 11. 역 Clark 변환 공식
     float va = v_alpha;
     float vb = -0.5f * v_alpha + 0.866f * v_beta;
     float vc = -0.5f * v_alpha - 0.866f * v_beta;
 
+
+    // 12.PWM 출력
     float duty_a = 0.5f + va / 12.0f;
     float duty_b = 0.5f + vb / 12.0f;
     float duty_c = 0.5f + vc / 12.0f;
@@ -1783,6 +1817,7 @@ void FOC_control(void){
     set_pwm_duty(smooth_duty_a, smooth_duty_b, smooth_duty_c);
 
     // 11. 추가: 간단한 속도 추정 (참고용)
+#if 0
     static uint32_t last_angle_time = 0;
     static float last_angle = 0;
     static float estimated_speed = 0;
@@ -1808,7 +1843,9 @@ void FOC_control(void){
                target_iq, smooth_iq_ref, iq_measured, iq_error_filt, vq_smooth, estimated_speed);
         last_print = HAL_GetTick();
     }
+#endif
 }
+#endif
 
 
 
